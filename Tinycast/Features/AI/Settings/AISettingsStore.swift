@@ -466,6 +466,7 @@ final class AISettingsStore {
         if connection.reasoningOptions?.isEmpty == true { connection.reasoningOptions = nil }
         connection.outputLimits = connection.outputLimits?.filter { seen.contains($0.key) }
         if connection.outputLimits?.isEmpty == true { connection.outputLimits = nil }
+        connection.searchesWeb = connection.declaresWebSearch ? true : nil
         return connection
     }
 

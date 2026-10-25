@@ -91,7 +91,8 @@ enum AIProviderFactory {
                     provider: connection.provider, baseURL: baseURL, model: model, effort: effort,
                     disablesThinking: effort == AIConnection.ReasoningOptions.noEffort
                         && connection.takesThinkingField,
-                    maxOutputTokens: connection.outputLimits?[model], headers: headers),
+                    maxOutputTokens: connection.outputLimits?[model], headers: headers,
+                    takesSearchTool: connection.declaresWebSearch),
                 apiKey: key)
         }
     }

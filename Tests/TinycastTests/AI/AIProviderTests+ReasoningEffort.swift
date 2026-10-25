@@ -273,3 +273,129 @@ private enum EffortFixtures {
                 effort: effort))
     }
 }
+
+extension AIProviderTests {
+    // MARK: Declared web search on a gateway
+
+    @Test func aGatewayMayDeclareSearchAndOffersNoneUntilItDoes() {
+        var gateway = AIConnection(
+            provider: .openAICompatible, baseURL: GatewaySearchFixtures.gateway, models: ["m"])
+        #expect(gateway.takesDeclaredSearch)
+        #expect(!gateway.capabilities(for: "m").webSearch, "an undeclared gateway offers no search")
+        gateway.searchesWeb = true
+        #expect(gateway.capabilities(for: "m").webSearch)
+    }
+
+    @Test func aDeclarationNeverFollowsTheConnectionToAVendorsOwnURL() {
+        var vendor = AIConnection(
+            provider: .openAICompatible, baseURL: GatewaySearchFixtures.gateway, models: ["m"],
+            searchesWeb: true)
+        vendor.baseURL = AIProviderKind.openAICompatible.defaultBaseURL
+        #expect(!vendor.declaresWebSearch)
+        #expect(!vendor.capabilities(for: "m").webSearch)
+    }
+
+    @Test func openRouterAndTheAnthropicShapeNeverTakeADeclaration() {
+        let router = AIConnection(
+            provider: .openRouter, baseURL: "https://proxy.example/v1", searchesWeb: true)
+        #expect(!router.declaresWebSearch, "OpenRouter at any URL keeps to its own plugin")
+        let anthropic = AIConnection(
+            provider: .anthropic, baseURL: "https://gateway.example", searchesWeb: true)
+        #expect(!anthropic.declaresWebSearch)
+    }
+
+    @MainActor
+    @Test func aDeclarationPersistsOnlyWhereItCanBeSent() throws {
+        let scratch = try ScratchDefaults("declared-search")
+        let store = AISettingsStore(defaults: scratch.defaults)
+        for (baseURL, searchesWeb) in [
+            (GatewaySearchFixtures.gateway, true), (AIProviderKind.openAICompatible.defaultBaseURL, true),
+            (GatewaySearchFixtures.gateway, false)
+        ] {
+            store.save(
+                AIConnection(
+                    provider: .openAICompatible, baseURL: baseURL, models: ["m"],
+                    searchesWeb: searchesWeb))
+        }
+        #expect(
+            AISettingsStore(defaults: scratch.defaults).connections.map(\.searchesWeb) == [true, nil, nil],
+            "unticking stores nothing")
+    }
+
+    @Test func aConnectionSavedBeforeTheDeclarationExistedStillLoads() throws {
+        let saved = Data(
+            """
+            [{"id":"6C1D0B8E-3F2A-4D5B-9E7C-1A2B3C4D5E6F","name":"","provider":"openAICompatible",\
+            "baseURL":"https://gateway.example/v1","models":["m"],"visionModels":[]}]
+            """.utf8)
+        let decoded = try JSONDecoder().decode([AIConnection].self, from: saved)
+        #expect(decoded.count == 1)
+        #expect(decoded.first?.searchesWeb == nil)
+    }
+
+    @Test func aDeclaredGatewayIsSentTheWebSearchToolOnlyWhileSearchIsOn() {
+        let searching = AIRequestBody.make(
+            GatewaySearchFixtures.turn(webSearch: true), configuration: GatewaySearchFixtures.declared)
+        #expect(GatewaySearchFixtures.toolTypes(searching) == ["web_search"])
+        #expect(searching["plugins"] == nil, "never OpenRouter's plugin")
+        let quiet = AIRequestBody.make(
+            GatewaySearchFixtures.turn(webSearch: false), configuration: GatewaySearchFixtures.declared)
+        #expect(quiet["tools"] == nil)
+    }
+
+    @Test func anUndeclaredEndpointIsNeverSentTheTool() {
+        let body = AIRequestBody.make(
+            GatewaySearchFixtures.turn(webSearch: true),
+            configuration: AIHTTPConfiguration(
+                provider: .openAICompatible, baseURL: GatewaySearchFixtures.gatewayURL, model: "m"))
+        #expect(body["tools"] == nil)
+    }
+
+    @Test func searchRidesAfterTheMCPToolsOfAnArmedTurn() {
+        let tool = AITool(
+            name: "fs__read", description: "Reads a file.",
+            parameters: .object(["type": .string("object")]), origin: "Files", title: "read")
+        let body = AIRequestBody.make(
+            GatewaySearchFixtures.turn(webSearch: true, tools: [tool]),
+            configuration: GatewaySearchFixtures.declared)
+        #expect(GatewaySearchFixtures.toolTypes(body) == ["function", "web_search"])
+    }
+
+    /// A search the gateway ran never comes back as a call for the tool loop to answer.
+    @Test func aSearchedReplyKeepsItsInlineSourceAndEndsCleanly() throws {
+        let data = try Data(contentsOf: Fixture.url("AI/gateway-web-search.txt"))
+        let events = try GatewaySearchFixtures.decodeAll(data, slice: data.count)
+        #expect(try events == GatewaySearchFixtures.decodeAll(data, slice: 7))
+        let text = events.compactMap { if case .text(let text) = $0 { text } else { nil } }.joined()
+        #expect(text.hasSuffix("([github.com](https://github.com/abue-ammar/tinycast/releases/latest))"))
+        #expect(!events.contains { if case .toolCallRequested = $0 { true } else { false } })
+        #expect(events.last == .finished, "the annotation chunk does not end the stream early")
+    }
+}
+
+private enum GatewaySearchFixtures {
+    static let gateway = "https://gateway.example/v1"
+    static let gatewayURL = URL(string: gateway)!
+    static let declared = AIHTTPConfiguration(
+        provider: .openAICompatible, baseURL: gatewayURL, model: "m", takesSearchTool: true)
+
+    static func turn(webSearch: Bool, tools: [AITool] = []) -> AIRequest {
+        AIRequest(
+            messages: [AIMessage(role: .user, text: "what shipped today?")], webSearch: webSearch,
+            tools: tools)
+    }
+
+    static func toolTypes(_ body: [String: Any]) -> [String?]? {
+        (body["tools"] as? [[String: Any]])?.map { $0["type"] as? String }
+    }
+
+    static func decodeAll(_ data: Data, slice: Int) throws -> [AIStreamEvent] {
+        var decoder = AIStreamDecoder(shape: .openAICompatible)
+        var events: [AIStreamEvent] = []
+        for start in stride(from: 0, to: data.count, by: slice) {
+            events += try decoder.feed(data[start..<min(start + slice, data.count)])
+        }
+        events += try decoder.finish()
+        return events
+    }
+}
